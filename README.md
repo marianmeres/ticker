@@ -185,10 +185,3 @@ All ticker instances provide: `subscribe()`, `start()`, `stop()`, `toggle()`,
 ### Helper Exports
 
 `isBrowser()`, `getRaf()`, `setTimeoutRAF()` — primarily for internal use.
-
-## Package Identity
-
-- **Name:** @marianmeres/ticker
-- **Author:** Marian Meres
-- **Repository:** https://github.com/marianmeres/ticker
-- **License:** MIT
