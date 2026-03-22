@@ -1,0 +1,1 @@
+A timing utility library providing store-compatible reactive tickers (fixed-frequency with drift correction, RAF-synchronized, and delayed async worker) for periodic execution in Deno, Node.js, and browser environments.
