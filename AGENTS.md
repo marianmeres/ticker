@@ -3,7 +3,7 @@
 ## Package Identity
 
 - **Name:** `@marianmeres/ticker`
-- **Version:** 1.16.2
+- **Version:** 1.17.0
 - **License:** MIT
 - **Repository:** https://github.com/marianmeres/ticker
 - **NPM:** https://www.npmjs.com/package/@marianmeres/ticker
@@ -119,21 +119,57 @@ interface DelayedWorkerTicker {
 
 ## Implementation Details
 
-### Drift Correction Algorithm
+### Drift Correction Algorithm (createTicker / createTickerRAF)
+
+Internal state:
+
+- `_baseInterval` — last raw interval value (from function or static). Powers
+  `getInterval()` and is passed as `previous` to the next interval-function call.
+- `_scheduledDelay` — last adjusted delay actually handed to `setTimeout` /
+  `setTimeoutRAF`. Used only for offset math.
+- `_last` — `Date.now()` at the end of the previous tick cycle (subscribers completed).
+  `0` = no previous tick (first tick after `start()`).
+
+Per tick:
 
 ```
-1. Record start timestamp before tick
-2. Execute subscriber callbacks (synchronous)
-3. Calculate execution duration
-4. Compute offset = duration - expected_interval
-5. Schedule next tick with adjusted interval: max(MIN_TIMEOUT, interval - offset)
+1. Publish Date.now() to subscribers (synchronous).
+2. If subscriber called stop(), return before scheduling.
+3. offset = _last === 0 ? 0 : (now - _last) - _scheduledDelay
+   (first tick skips correction; subsequent ticks measure actual cycle time
+    against the last scheduled delay.)
+4. _baseInterval  = _getInterval(_baseInterval)
+5. _scheduledDelay = max(MIN_TIMEOUT, _baseInterval - offset)
+6. Schedule next tick via setTimeout(_tick, _scheduledDelay).
+7. _last = now
 ```
+
+`MIN_TIMEOUT` is `0` for `createTicker`, `1000/60` (~16.67ms) for `createTickerRAF`.
+
+### Delayed Worker Algorithm (createDelayedWorkerTicker)
+
+No drift correction — the contract is "delay between calls," not "fixed frequency."
+
+Per tick:
+
+```
+1. If stopped, return.
+2. Publish { started: Date.now() }.
+3. Await worker(previous).
+4. If still running, publish { started, finished: Date.now(), error?, result? }.
+5. If still running, schedule next tick via setTimeout(_tick, _baseInterval).
+```
+
+`stop()` publishes `{ 0, 0, null, null }` after clearing the timer, so subscribers
+observe a clean "stopped" state regardless of whether a worker was in flight.
 
 ### Timer Cleanup
 
 - Regular ticker: `clearTimeout(timerId)`
 - RAF ticker: Timer ID is a cancel function, called directly
 - Both reset internal state on stop
+- Timer handle uses `null` as the sentinel (not `0`); type is
+  `ReturnType<typeof setTimeout> | (() => void) | null`.
 
 ### Error Handling
 
@@ -182,10 +218,21 @@ ticker.start();
 
 ## Constraints
 
-- Interval must be positive non-zero integer (throws `TypeError` otherwise)
-- RAF ticker warns if interval < 16.67ms (60Hz limit)
-- Subscriber work should be synchronous; for async work use `createDelayedWorkerTicker`
-- Store value is `0` when stopped, timestamp (`Date.now()`) when running
+- Interval must be a finite positive number (throws `TypeError` otherwise). Non-integer
+  values are accepted and floored via `Math.floor`. `NaN`, `Infinity`, `-Infinity`, and
+  values `≤ 0` all throw.
+- The initial interval (static or function-returned with `previous = 0`) is validated
+  eagerly at construction time — errors surface on `createTicker(…)`, not on first tick.
+- RAF ticker warns at construction if a static interval is `< 1000/60` (~16.67ms).
+  Function-form intervals are not warned upfront; their values are clamped at runtime
+  via `MIN_TIMEOUT`.
+- Subscriber work should be synchronous; for async work use `createDelayedWorkerTicker`.
+- `createTicker` / `createTickerRAF` store value is `0` when stopped, timestamp
+  (`Date.now()`) when running.
+- `createDelayedWorkerTicker` store value on `stop()` is the zeroed
+  `DelayedTickerVal` (`{ 0, 0, null, null }`), matching the documented "stopped" row.
+- `getInterval()` is a pure read; the interval function is only invoked at
+  construction, on `start()`, on `setInterval()`, and on each tick.
 
 ## Testing
 

@@ -437,3 +437,197 @@ Deno.test(
 		assertEquals(t.isStarted(), false);
 	},
 );
+
+// =============================================================================
+// Timing precision / first-tick regression
+// =============================================================================
+
+Deno.test(
+	{
+		name: "second tick fires within ~1 interval (first-tick drift regression)",
+		sanitizeOps: false,
+		sanitizeResources: false,
+	},
+	async () => {
+		// Regression test for the pre-1.17 bug where `_last` was initialized to the
+		// start of the first tick, causing `_duration` on tick 1 to measure only
+		// subscriber time and producing a huge negative offset — delaying the
+		// second tick by ~2x the configured interval.
+		const INTERVAL = 50;
+		const timestamps: number[] = [];
+		const t = createTicker(INTERVAL);
+		const unsub = t.subscribe((v) => {
+			if (v) timestamps.push(v);
+		});
+
+		t.start();
+		// wait for start tick + second tick (~50ms) + a bit of slack
+		await sleep(INTERVAL * 2);
+		t.stop();
+		unsub();
+
+		// We must have observed at least two ticks
+		assertEquals(
+			timestamps.length >= 2,
+			true,
+			`Expected at least 2 ticks, got ${timestamps.length}`,
+		);
+
+		// The gap between tick 1 (immediate) and tick 2 should be ~INTERVAL,
+		// not ~2*INTERVAL. Allow generous 1.5x slack for scheduler jitter.
+		const gap = timestamps[1] - timestamps[0];
+		assertEquals(
+			gap < INTERVAL * 1.5,
+			true,
+			`First→second tick gap was ${gap}ms, expected < ${INTERVAL * 1.5}ms`,
+		);
+	},
+);
+
+Deno.test(
+	{
+		name: "tick cadence stays close to configured interval over many ticks",
+		sanitizeOps: false,
+		sanitizeResources: false,
+	},
+	async () => {
+		const INTERVAL = 20;
+		const TOTAL_MS = 200;
+		const timestamps: number[] = [];
+		const t = createTicker(INTERVAL);
+		const unsub = t.subscribe((v) => {
+			if (v) timestamps.push(v);
+		});
+
+		t.start();
+		await sleep(TOTAL_MS);
+		t.stop();
+		unsub();
+
+		// Expect roughly TOTAL_MS / INTERVAL ticks, ±2 for jitter
+		const expected = Math.floor(TOTAL_MS / INTERVAL);
+		assertEquals(
+			timestamps.length >= expected - 2,
+			true,
+			`Got ${timestamps.length} ticks in ${TOTAL_MS}ms, expected ≥ ${expected - 2}`,
+		);
+	},
+);
+
+// =============================================================================
+// getInterval() purity
+// =============================================================================
+
+Deno.test("getInterval does not re-invoke the interval function", () => {
+	let callCount = 0;
+	const t = createTicker(() => {
+		callCount++;
+		return 100;
+	});
+
+	const initialCallCount = callCount;
+	// call getInterval repeatedly; it must not advance the counter
+	t.getInterval();
+	t.getInterval();
+	t.getInterval();
+	assertEquals(callCount, initialCallCount);
+});
+
+Deno.test("delayed worker getInterval does not re-invoke the interval function", () => {
+	let callCount = 0;
+	const t = createDelayedWorkerTicker(
+		() => "ok",
+		() => {
+			callCount++;
+			return 100;
+		},
+	);
+
+	const initialCallCount = callCount;
+	t.getInterval();
+	t.getInterval();
+	t.getInterval();
+	assertEquals(callCount, initialCallCount);
+});
+
+// =============================================================================
+// Delayed worker stop semantics
+// =============================================================================
+
+Deno.test(
+	{
+		name: "delayed worker stop emits zeroed state",
+		sanitizeOps: false,
+		sanitizeResources: false,
+	},
+	async () => {
+		const t = createDelayedWorkerTicker(() => "done", 10);
+		const log: any[] = [];
+		const unsub = t.subscribe((v) => log.push(v));
+
+		t.start();
+		await sleep(30);
+		t.stop();
+		unsub();
+
+		// Last emission must be the zeroed "stopped" state
+		const last = log[log.length - 1];
+		assertEquals(last.started, 0);
+		assertEquals(last.finished, 0);
+		assertEquals(last.error, null);
+		assertEquals(last.result, null);
+	},
+);
+
+Deno.test(
+	{
+		name: "delayed worker stop during in-flight worker still emits zeroed state",
+		sanitizeOps: false,
+		sanitizeResources: false,
+	},
+	async () => {
+		// Worker is slow; we stop() while it's mid-await.
+		const t = createDelayedWorkerTicker(
+			async () => {
+				await sleep(50);
+				return "slow";
+			},
+			10,
+		);
+		const log: any[] = [];
+		const unsub = t.subscribe((v) => log.push(v));
+
+		t.start();
+		await sleep(10); // let the worker start but not finish
+		t.stop();
+
+		// let the in-flight worker resolve; stop() must have already emitted zeroed
+		await sleep(60);
+		unsub();
+
+		const last = log[log.length - 1];
+		assertEquals(last.started, 0);
+		assertEquals(last.finished, 0);
+		assertEquals(last.error, null);
+		assertEquals(last.result, null);
+	},
+);
+
+// =============================================================================
+// parseInt → Math.floor coercion
+// =============================================================================
+
+Deno.test("float intervals are floored, not parseInt-ed", () => {
+	// parseInt("1e3", 10) = 1 (wrong). Math.floor(1e3) = 1000 (correct).
+	// Directly passing a number for coverage:
+	const t = createTicker(1.9);
+	assertEquals(t.getInterval(), 1);
+
+	const t2 = createTicker(1000.5);
+	assertEquals(t2.getInterval(), 1000);
+});
+
+Deno.test("Infinity interval is rejected", () => {
+	assertThrows(() => createTicker(Infinity), TypeError, "Invalid interval");
+	assertThrows(() => createTicker(-Infinity), TypeError, "Invalid interval");
+});

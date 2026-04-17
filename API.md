@@ -44,11 +44,11 @@ createTicker(interval?: Interval, start?: boolean, logger?: Function): Ticker
 
 **Parameters:**
 
-| Parameter        | Type                       | Default | Description                                                   |
-| ---------------- | -------------------------- | ------- | ------------------------------------------------------------- |
-| `interval`       | `Interval`                 | `1000`  | Interval in milliseconds, or function returning milliseconds. |
-| `startOrOptions` | `boolean \| TickerOptions` | `false` | Whether to start immediately, or an options object.           |
-| `logger`         | `Function \| null`         | `null`  | Optional debug logger function (legacy signature only).       |
+| Parameter        | Type                       | Default | Description                                                                                                                                 |
+| ---------------- | -------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `interval`       | `Interval`                 | `1000`  | Interval in milliseconds, or function returning milliseconds. Non-integer values are floored; `NaN`/`Infinity`/`≤0` throw `TypeError`.      |
+| `startOrOptions` | `boolean \| TickerOptions` | `false` | Whether to start immediately, or an options object.                                                                                         |
+| `logger`         | `Function \| null`         | `null`  | Optional debug logger function (legacy signature only).                                                                                     |
 
 **Returns:** [`Ticker`](#ticker)
 
@@ -230,12 +230,19 @@ interface Ticker {
 
 	/**
 	 * Change the interval dynamically. Accepts a number or a function.
+	 * Takes effect on the next scheduled tick; the currently pending tick
+	 * still uses the previously scheduled delay. `getInterval()` reflects
+	 * the change immediately.
 	 * Returns the ticker instance for chaining.
 	 */
 	setInterval(msOrFn: Interval): Ticker;
 
 	/**
 	 * Get the current interval value in milliseconds.
+	 *
+	 * Pure read — does **not** re-invoke the interval function. Returns the
+	 * most recently computed value (from construction, `setInterval()`, or
+	 * the latest tick).
 	 */
 	getInterval(): number;
 }
@@ -262,7 +269,10 @@ interface DelayedWorkerTicker {
 	start(): DelayedWorkerTicker;
 
 	/**
-	 * Stop the worker ticker. Returns the ticker instance for chaining.
+	 * Stop the worker ticker. Emits a zeroed state (`{ started: 0, finished: 0,
+	 * error: null, result: null }`) so subscribers observe a clean "stopped"
+	 * signal. If a worker is mid-`await` when `stop()` is called, its result
+	 * (or error) is discarded. Returns the ticker instance for chaining.
 	 */
 	stop(): DelayedWorkerTicker;
 
@@ -279,12 +289,15 @@ interface DelayedWorkerTicker {
 
 	/**
 	 * Change the interval dynamically. Accepts a number or a function.
+	 * Takes effect after the currently pending tick (if any).
 	 * Returns the ticker instance for chaining.
 	 */
 	setInterval(ms: Interval): DelayedWorkerTicker;
 
 	/**
 	 * Get the current interval value in milliseconds.
+	 *
+	 * Pure read — does **not** re-invoke the interval function.
 	 */
 	getInterval(): number;
 }
@@ -320,6 +333,10 @@ interface DelayedTickerVal {
 | `> 0`     | `0`        | `null`  | Worker is currently running   |
 | `> 0`     | `> 0`      | `null`  | Worker completed successfully |
 | `> 0`     | `> 0`      | truthy  | Worker threw an error         |
+
+Note: `stop()` always publishes the first (zeroed) row. A subscriber that observes
+`started > 0, finished === 0` can therefore assume the worker is genuinely in flight —
+not stuck in a stale state after a stop.
 
 ---
 
@@ -388,6 +405,16 @@ type Interval = number | ((previous: number, storeVal: any) => number);
 | ---------- | -------- | ---------------------------------------------- |
 | `previous` | `number` | The previous interval value in milliseconds.   |
 | `storeVal` | `any`    | The current store value (timestamp or object). |
+
+**Validation:** interval values (both numeric and function-returned) must resolve to a
+finite positive number. `NaN`, `Infinity`, `-Infinity`, and values `≤ 0` throw `TypeError`.
+Non-integer values are floored (`Math.floor`). The initial interval is validated eagerly
+at construction; function-returned values are validated on every tick.
+
+**Invocation cadence of function-form intervals:** the function is called at construction
+(with `previous = 0`), on every `start()` (with `previous = 0`), on `setInterval()` (with
+the prior `previous`), and on every tick (with the prior `previous`). It is **not** called
+by `getInterval()`.
 
 **Examples:**
 
@@ -493,3 +520,72 @@ const cancel = setTimeoutRAF(() => {
 // To cancel before execution:
 cancel();
 ```
+
+---
+
+## Behavior Changes
+
+### 1.17.0
+
+The public API surface is unchanged. These are observable behavior changes that fix bugs
+or clean up inconsistencies. They are technically breaking for code that depended on the
+old behavior.
+
+#### `DelayedWorkerTicker.stop()` now emits a zeroed state
+
+- **Before:** `stop()` cleared the internal timer and flipped `isStarted`, but did **not**
+  publish anything to subscribers. The store retained whatever the last worker emitted.
+  If `stop()` was called while a worker was in flight, subscribers were left observing
+  `{ started: X, finished: 0 }` — the exact shape that documents "worker running".
+- **After:** `stop()` publishes `{ started: 0, finished: 0, error: null, result: null }`,
+  matching the documented "stopped" row of the state table and mirroring `Ticker.stop()`'s
+  `0` emit.
+- **Migration:** subscribers that filter only on `started`/`finished` transitions will
+  receive one additional emission per `stop()` call. If you counted emissions, add one
+  per `stop()`. If you want the old behavior, use a `skip-last` filter in your subscriber
+  or ignore events where `started === 0 && finished === 0`.
+
+#### `getInterval()` is now a pure read
+
+- **Before:** for function-form intervals, `getInterval()` invoked the function fresh on
+  every call (with `previous = 0`). Side-effectful functions (e.g. counters) were
+  advanced by calls to `getInterval()`.
+- **After:** `getInterval()` returns the most recently computed value with no side
+  effects. The interval function is invoked only at construction, on `start()`, on
+  `setInterval()`, and on each tick.
+- **Migration:** no change needed for static intervals or pure function intervals. For
+  stateful interval functions that unintentionally relied on `getInterval()` advancing
+  state, refactor the state update into the tick path (or a subscriber).
+
+#### Interval validation: `Math.floor` replaces `parseInt`
+
+- **Before:** `parseInt(ms, 10)` coerced the input via stringification. Exponential
+  strings (`"1e3"`) parsed to `1` (not `1000`). `Infinity` coerced to `"Infinity"` →
+  `NaN` → thrown.
+- **After:** `Number(ms)` is validated with `Number.isFinite` and floored with
+  `Math.floor`. Strings are still accepted via coercion. `"1e3"` is now correctly `1000`.
+  `Infinity` and `-Infinity` throw `TypeError` explicitly.
+- **Migration:** no change for normal numeric inputs. Any code that passed exponential
+  strings and relied on `parseInt`'s truncation to the mantissa will now see the full
+  value.
+
+#### Fixed: first-tick drift over-correction
+
+- **Before:** on the first tick after every `start()`, the drift-correction offset was
+  computed against only the subscriber's synchronous work duration (not a full cycle).
+  This produced a large negative offset, delaying the **second** tick by roughly `2×`
+  the configured interval.
+- **After:** drift correction is skipped on the first tick; subsequent ticks measure
+  drift against the previous cycle's actual elapsed time. Second tick now fires at `~1×`
+  the configured interval.
+- **Migration:** none. Code observing the second tick now sees it approximately one
+  interval earlier than before.
+
+#### Internal cleanup (not observable)
+
+- `_timerId` is now properly typed (`ReturnType<typeof setTimeout> | (() => void) | null`)
+  instead of `any`. Uses `null` as the sentinel instead of `0`.
+- `_previousInterval` has been split into `_baseInterval` (last raw interval, drives
+  `getInterval()`) and `_scheduledDelay` (last adjusted delay, drives drift correction).
+- `createDelayedWorkerTicker` now eagerly computes its initial `_baseInterval` at
+  construction, matching `createTicker`. Previously it deferred to the first tick.

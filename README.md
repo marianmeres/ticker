@@ -104,6 +104,10 @@ ticker.subscribe(({ started, finished, error, result }) => {
 ticker.start();
 ```
 
+Calling `stop()` publishes a zeroed state (`started: 0, finished: 0, error: null, result: null`)
+so subscribers always observe a clean "stopped" signal, mirroring `createTicker`'s `0` emit on
+stop. If a worker is mid-`await` when `stop()` is called, the in-flight result is discarded.
+
 ## Dynamic Intervals
 
 The interval can be a function that returns the number of milliseconds. This allows for
@@ -162,6 +166,21 @@ const ticker = createTicker(1000, {
 	},
 });
 ```
+
+## Behavior Notes
+
+- **Interval values are floored to integers.** Floats like `100.9` are accepted and treated
+  as `100`. `NaN`, `Infinity`, `-Infinity`, and non-positive values throw `TypeError` at the
+  point they are first observed (construction, `setInterval()`, or from an interval
+  function).
+- **`getInterval()` is a pure read.** It returns the most recently computed interval and
+  does **not** re-invoke a function-form interval. Side-effectful interval functions (e.g.
+  counters captured in closure) advance only on actual ticks.
+- **Drift correction starts at the second tick.** The first tick after `start()` fires
+  immediately; the configured interval is applied starting with the gap to the second tick.
+- **`setInterval(newValue)` takes effect on the next scheduled tick.** The currently pending
+  tick still uses the previously scheduled delay. `getInterval()` reflects the change
+  immediately.
 
 ---
 

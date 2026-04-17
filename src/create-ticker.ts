@@ -58,24 +58,30 @@ export interface Ticker {
 	 */
 	setInterval: (msOrFn: Interval) => Ticker;
 	/**
-	 * Get the current interval value in milliseconds.
+	 * Get the current interval value in milliseconds. Pure read — does not
+	 * invoke the interval function.
 	 */
 	getInterval: () => number;
 }
 
 /**
- * Validates that the interval is a positive non-zero integer.
- * @throws {TypeError} If the interval is invalid.
+ * Validates that the interval is a finite positive number, coerced to integer
+ * via `Math.floor`.
+ *
+ * @throws {TypeError} If the interval is not finite or not positive.
  */
-const _assertValidInterval = (ms: number): number => {
-	ms = parseInt(ms as any, 10);
-	if (Number.isNaN(ms) || ms <= 0) {
+const _assertValidInterval = (ms: unknown): number => {
+	const n = typeof ms === "number" ? ms : Number(ms);
+	if (!Number.isFinite(n) || n <= 0) {
 		throw new TypeError(
-			`Invalid interval. Expecting positive non-zero number of milliseconds.`,
+			`Invalid interval. Expecting positive finite number of milliseconds.`,
 		);
 	}
-	return ms;
+	return Math.floor(n);
 };
+
+/** Internal: union of possible timer handle shapes. */
+type TimerHandle = ReturnType<typeof setTimeout> | (() => void) | null;
 
 /** Internal ticker factory */
 function _createTicker(
@@ -85,11 +91,10 @@ function _createTicker(
 	useRaf = false,
 	onError: ErrorHandler | null = null,
 ): Ticker {
-	// for debug
 	const _log = (...v: unknown[]) =>
 		typeof logger === "function" ? logger.apply(null, v) : null;
 
-	// sanity check
+	// sanity check (static intervals only; function intervals are clamped at runtime by MIN_TIMEOUT)
 	if (useRaf && typeof interval === "number" && interval < 1000 / 60) {
 		console.warn(
 			[
@@ -101,76 +106,73 @@ function _createTicker(
 	const MIN_TIMEOUT = useRaf ? 1000 / 60 : 0;
 	const _setTimeout = useRaf ? setTimeoutRAF : setTimeout;
 
-	// initialize - pass onError to underlying store if provided
 	const _store = createStore<number>(0, onError ? { onError } : undefined);
-	let _timerId: any = 0;
+	let _timerId: TimerHandle = null;
 
 	const _getInterval = (previous: number) =>
 		_assertValidInterval(
 			typeof interval === "function" ? interval(previous, _store.get()) : interval,
 		);
 
-	// track the adjusted interval
-	let _previousInterval = _getInterval(0);
+	// `_baseInterval` = last raw interval value (from fn or static). Drives `getInterval()`
+	// and is passed as `previous` to the next interval-function call.
+	let _baseInterval = _getInterval(0);
+	// `_scheduledDelay` = last adjusted delay actually handed to setTimeout. Used only for
+	// drift-correction offset math.
+	let _scheduledDelay = _baseInterval;
 
-	// special case flag to be able to stop from inside
+	// special case flag so we can stop from inside a subscriber
 	let _isStarted = start;
 
+	// `_last` = Date.now() at the end of the previous tick cycle (after subscribers ran).
+	// 0 = no previous tick yet (used to skip drift correction on the first tick).
 	let _last = 0;
 
 	const _tick = () => {
-		const _start = Date.now();
-
-		// maybe initialize
-		_last ||= _start;
-
-		// publish the tick (which is a sync call, which may trigger loads of work)
+		// publish the tick (subscribers run synchronously and may take time)
 		// note: subscriber errors are caught by the underlying store/pubsub
 		_store.set(Date.now());
 
-		// we might have stopped from inside the subscriber, so return early
+		// subscriber may have called stop() — bail out before scheduling the next tick
 		if (!_isStarted) return;
 
-		// which could have taken some time, so calculate the offset
-		const _duration = Date.now() - _last;
-		const _offset = _duration ? _duration - _previousInterval : 0;
+		const _now = Date.now();
+		// First tick: no previous cycle to measure drift against.
+		// Subsequent ticks: offset = actual cycle time − scheduled delay.
+		const _offset = _last === 0 ? 0 : _now - _last - _scheduledDelay;
 
-		// schedule next tick while applying the offset
-		const _nextInterval = Math.max(
-			MIN_TIMEOUT,
-			_getInterval(_previousInterval) - _offset,
-		);
-		_timerId = _setTimeout(_tick, _nextInterval);
-		_previousInterval = _nextInterval;
+		_baseInterval = _getInterval(_baseInterval);
+		_scheduledDelay = Math.max(MIN_TIMEOUT, _baseInterval - _offset);
 
-		_last = Date.now();
+		_timerId = _setTimeout(_tick, _scheduledDelay);
+		_last = _now;
 
-		// debug
-		_log({ _start, _duration, _offset, _nextInterval });
+		_log({ _now, _offset, _baseInterval, _scheduledDelay });
+	};
+
+	const _clearTimer = () => {
+		if (_timerId !== null) {
+			if (typeof _timerId === "function") _timerId();
+			else clearTimeout(_timerId);
+			_timerId = null;
+		}
 	};
 
 	const ticker: Ticker = {
 		subscribe: _store.subscribe,
 		start: () => {
 			_isStarted = true;
-			// reinitialize _previousInterval on start to fix the restart bug
-			_previousInterval = _getInterval(0);
-			!_timerId && _tick();
+			// reset drift-correction state so restart behaves like a fresh start
+			_last = 0;
+			_baseInterval = _getInterval(0);
+			_scheduledDelay = _baseInterval;
+			if (_timerId === null) _tick();
 			return ticker;
 		},
 		stop: () => {
 			_isStarted = false;
 			_store.set(0);
-			if (_timerId) {
-				// for RAF
-				if (typeof _timerId === "function") {
-					_timerId();
-				} // for regular setTimeout
-				else {
-					clearTimeout(_timerId);
-				}
-				_timerId = 0;
-			}
+			_clearTimer();
 			_last = 0;
 			return ticker;
 		},
@@ -181,12 +183,13 @@ function _createTicker(
 		isStarted: () => _isStarted,
 		setInterval: (msOrFn: Interval) => {
 			interval = msOrFn;
+			// eagerly refresh so getInterval() reflects the change immediately
+			_baseInterval = _getInterval(_baseInterval);
 			return ticker;
 		},
-		getInterval: () => _getInterval(0),
+		getInterval: () => _baseInterval,
 	};
 
-	// start now?
 	if (start) ticker.start();
 
 	return ticker;
@@ -200,7 +203,7 @@ function _createTicker(
  * when stopped.
  *
  * @param interval - Interval in milliseconds, or a function returning the interval.
- *                   Defaults to 1000ms.
+ *                   Non-integer values are floored. Defaults to 1000ms.
  * @param startOrOptions - Whether to start immediately (boolean), or options object.
  * @param logger - Optional debug logger function (legacy signature only).
  * @returns A Ticker instance with start/stop/subscribe methods.
@@ -227,7 +230,6 @@ export function createTicker(
 	startOrOptions: boolean | TickerOptions = false,
 	logger: ((...args: unknown[]) => void) | null = null,
 ): Ticker {
-	// Support both legacy (boolean, logger) and new (options object) signatures
 	if (typeof startOrOptions === "object" && startOrOptions !== null) {
 		const opts = startOrOptions;
 		return _createTicker(
@@ -254,7 +256,8 @@ export function createTicker(
  * the browser's repaint cycle. The minimum effective interval is ~16.67ms (60Hz).
  *
  * @param interval - Interval in milliseconds, or a function returning the interval.
- *                   Defaults to 1000ms. Values below 16.67ms will trigger a warning.
+ *                   Defaults to 1000ms. Static values below 16.67ms trigger a warning;
+ *                   dynamic values are clamped to ~16.67ms at runtime.
  * @param startOrOptions - Whether to start immediately (boolean), or options object.
  * @param logger - Optional debug logger function (legacy signature only).
  * @returns A Ticker instance with start/stop/subscribe methods.
@@ -278,7 +281,6 @@ export const createTickerRAF = (
 	startOrOptions: boolean | TickerOptions = false,
 	logger: ((...args: unknown[]) => void) | null = null,
 ): Ticker => {
-	// Support both legacy (boolean, logger) and new (options object) signatures
 	if (typeof startOrOptions === "object" && startOrOptions !== null) {
 		const opts = startOrOptions;
 		return _createTicker(
@@ -306,9 +308,9 @@ export interface DelayedWorkerTickerOptions {
  * Value emitted by DelayedWorkerTicker on each tick.
  */
 export interface DelayedTickerVal {
-	/** Timestamp when the worker started (or 0 if not started) */
+	/** Timestamp when the worker started (or 0 if not started / stopped) */
 	started: number;
-	/** Timestamp when the worker finished (or 0 if still running) */
+	/** Timestamp when the worker finished (or 0 if still running / stopped) */
 	finished: number;
 	/** Error thrown by the worker, if any */
 	error: any;
@@ -332,7 +334,9 @@ export interface DelayedWorkerTicker {
 	 */
 	start: () => DelayedWorkerTicker;
 	/**
-	 * Stop the worker ticker. Returns the ticker instance for chaining.
+	 * Stop the worker ticker. Also resets the store to the zeroed state
+	 * so subscribers observe a clean "stopped" signal. Returns the ticker
+	 * instance for chaining.
 	 */
 	stop: () => DelayedWorkerTicker;
 	/**
@@ -349,7 +353,8 @@ export interface DelayedWorkerTicker {
 	 */
 	setInterval: (ms: Interval) => DelayedWorkerTicker;
 	/**
-	 * Get the current interval value in milliseconds.
+	 * Get the current interval value in milliseconds. Pure read — does not
+	 * invoke the interval function.
 	 */
 	getInterval: () => number;
 }
@@ -402,7 +407,6 @@ export const createDelayedWorkerTicker = (
 	interval: Interval = 1000,
 	startOrOptions: boolean | DelayedWorkerTickerOptions = false,
 ): DelayedWorkerTicker => {
-	// Support both legacy (boolean) and new (options object) signatures
 	const start = typeof startOrOptions === "object" && startOrOptions !== null
 		? startOrOptions.start ?? false
 		: (startOrOptions as boolean);
@@ -415,10 +419,9 @@ export const createDelayedWorkerTicker = (
 		finished: 0,
 		error: null,
 		result: null,
-		...(o || {}),
+		...o,
 	});
 
-	// initialize - pass onError to underlying store if provided
 	const _store = createStore<DelayedTickerVal>(
 		_createVal(),
 		onError ? { onError } : undefined,
@@ -429,9 +432,10 @@ export const createDelayedWorkerTicker = (
 			typeof interval === "function" ? interval(previous, _store.get()) : interval,
 		);
 
-	let _timerId: any = 0;
-	let _isStarted: boolean = start;
-	let _previousInterval = 0;
+	let _timerId: TimerHandle = null;
+	let _isStarted = start;
+	// eagerly computed, consistent with createTicker; makes getInterval() pure
+	let _baseInterval = _getInterval(0);
 
 	const _tick = async () => {
 		if (!_isStarted) return;
@@ -440,21 +444,22 @@ export const createDelayedWorkerTicker = (
 			const previous = _store.get();
 			_store.set(_createVal({ started }));
 			const result = await worker(previous);
-			// update only if has not been stopped in the meantime...
-			_isStarted &&
+			// only publish the completion state if we haven't been stopped in the meantime
+			if (_isStarted) {
 				_store.set(
 					_createVal({ started, finished: Date.now(), error: null, result }),
 				);
+			}
 		} catch (error) {
-			_isStarted &&
+			if (_isStarted) {
 				_store.set(_createVal({ started, finished: Date.now(), error }));
+			}
 		}
 
 		if (_isStarted) {
-			_timerId && clearTimeout(_timerId);
-			const _nextInterval = _getInterval(_previousInterval || _getInterval(0));
-			_timerId = setTimeout(_tick, _nextInterval);
-			_previousInterval = _nextInterval;
+			if (_timerId !== null) clearTimeout(_timerId as ReturnType<typeof setTimeout>);
+			_baseInterval = _getInterval(_baseInterval);
+			_timerId = setTimeout(_tick, _baseInterval);
 		}
 	};
 
@@ -462,16 +467,19 @@ export const createDelayedWorkerTicker = (
 		subscribe: _store.subscribe,
 		start: () => {
 			_isStarted = true;
-			_previousInterval = _getInterval(0);
-			!_timerId && _tick();
+			_baseInterval = _getInterval(0);
+			if (_timerId === null) _tick();
 			return ticker;
 		},
 		stop: () => {
-			if (_timerId) {
-				clearTimeout(_timerId);
-				_timerId = 0;
-			}
 			_isStarted = false;
+			if (_timerId !== null) {
+				clearTimeout(_timerId as ReturnType<typeof setTimeout>);
+				_timerId = null;
+			}
+			// reset to zeroed state so subscribers observe a clean "stopped" signal
+			// (consistent with createTicker's stop() publishing 0)
+			_store.set(_createVal());
 			return ticker;
 		},
 		toggle: () => {
@@ -481,12 +489,12 @@ export const createDelayedWorkerTicker = (
 		isStarted: () => _isStarted,
 		setInterval: (msOrFn: Interval) => {
 			interval = msOrFn;
+			_baseInterval = _getInterval(_baseInterval);
 			return ticker;
 		},
-		getInterval: () => _getInterval(0),
+		getInterval: () => _baseInterval,
 	};
 
-	// start now?
 	if (start) ticker.start();
 
 	return ticker;

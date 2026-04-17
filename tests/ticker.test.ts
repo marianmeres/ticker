@@ -61,14 +61,24 @@ Deno.test(
 
 		t.start();
 
-		// Wait long enough for at least one scheduled tick after the immediate start tick
-		// RAF polyfill runs at ~16.67ms, plus we need time for the setTimeoutRAF scheduling
+		// Wait long enough for the start tick + at least one scheduled tick.
+		// RAF polyfill runs at ~16.67ms; in 50ms we expect 2-3 ticks plus
+		// the initial 0 and the stop 0 → 4-5 log entries.
 		await sleep(50);
 		t.stop();
 		unsub();
 
-		// 0 (factory), num (start tick), num (second tick), 0 (stop)
-		assertEquals(log.length, 4);
+		// First entry is 0 (factory), last is 0 (stop), middle are timestamps.
+		assertEquals(log[0], 0);
+		assertEquals(log[log.length - 1], 0);
+		assertEquals(
+			log.length >= 4 && log.length <= 5,
+			true,
+			`Expected 4-5 entries, got ${log.length}: ${JSON.stringify(log)}`,
+		);
+		for (let i = 1; i < log.length - 1; i++) {
+			assertEquals(log[i] > 0, true);
+		}
 	},
 );
 
